@@ -1,0 +1,76 @@
+// Small shared helpers for the scripts.
+import { readdir, readFile, rm, rmdir } from 'node:fs/promises';
+import { join, normalize, dirname } from 'node:path';
+
+// Files under a folder.
+export async function walk(dir, match = /\.(ts|tsx|mjs|py|sql)$/) {
+  const entries = await readdir(dir, { withFileTypes: true, recursive: true }).catch(() => []);
+  return entries.filter(e => e.isFile() && match.test(e.name))
+    .map(e => join(e.parentPath, e.name));
+}
+
+// Where a feature's folder is. "core" is the project's own foundation and essentials.
+export const dirOf = id => (id === 'core' ? 'core' : `features/${id}`);
+
+export async function manifests() {
+  const found = new Map();
+  const core = await readFile(join('core', 'manifest.json'), 'utf8').catch(() => null);
+  if (core) found.set('core', JSON.parse(core));
+  for (const entry of await readdir('features', { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const text = await readFile(join('features', entry.name, 'manifest.json'), 'utf8').catch(() => null);
+    found.set(entry.name, text && JSON.parse(text));
+  }
+  return found;
+}
+
+// A feature is on if it is enabled and everything it requires is on.
+export function activeIds(found) {
+  const on = new Set();
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const [id, m] of found) {
+      if (on.has(id) || !m || m.enabled === false || !m.requires.every(need => on.has(need))) continue;
+      on.add(id);
+      grew = true;
+    }
+  }
+  return on;
+}
+
+// Relative imports of a file, as project paths.
+export async function imports(file) {
+  const text = await readFile(file, 'utf8');
+  if (file.endsWith('.py')) {
+    // "from features.x.backend import y", "import core.site", and relative "from ..db import q".
+    return [...text.matchAll(/^\s*(?:from|import)\s+([.\w]+)/gm)].map(([, spec]) => {
+      const dots = spec.match(/^\.*/)[0].length;
+      const rest = spec.slice(dots).split('.');
+      return dots ? join(dirname(file), ...Array(dots - 1).fill('..'), ...rest) : join(...rest);
+    }).filter(p => /^(app|core|features|generated)(\W|$)/.test(p));
+  }
+  const specs = text.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*['"](\.{1,2}\/[^'"]+)['"]/g);
+  return [...specs].map(m => normalize(join(dirname(file), m[1])));
+}
+
+// Tables each module's models create (Django names them <module>_<model>), read from its migrations.
+export async function tables(ids) {
+  const owner = new Map();
+  for (const id of ids) {
+    for (const file of await walk(join(dirOf(id), 'backend/migrations'), /\.py$/)) {
+      const text = await readFile(file, 'utf8');
+      for (const m of text.matchAll(/CreateModel\(\s*name\s*=\s*['"](\w+)['"]/g)) owner.set(`${id}_${m[1].toLowerCase()}`, id);
+    }
+  }
+  return owner;
+}
+
+// Deletes every file under a folder that `keep` doesn't want (paths use "/"), then the folders left empty.
+export async function prune(dir, keep) {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = `${dir.replaceAll('\\', '/')}/${entry.name}`;
+    if (entry.isDirectory()) await prune(path, keep);
+    else if (!keep(path)) await rm(path);
+  }
+  if (!(await readdir(dir)).length) await rmdir(dir);
+}
